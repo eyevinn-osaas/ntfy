@@ -1,27 +1,49 @@
-# ntfy on Eyevinn Open Source Cloud
+# Eyevinn Open Source Cloud
 
-[ntfy](https://ntfy.sh) is a simple HTTP-based pub-sub notification service. With ntfy you can send notifications to your phone or desktop via scripts from any computer, without signing up or paying any fees.
+## Turn Your Open Source Project into a Revenue Stream
 
-## Deploy on OSC
+Welcome to [Eyevinn Open Source Cloud](https://www.osaas.io) - the platform that democratizes infrastructure and creates sustainable revenue for open source creators.
 
-This service is available in the [Eyevinn Open Source Cloud](https://www.osaas.io) catalog. You can deploy your own ntfy instance with one click.
+### Why Eyevinn Open Source Cloud Benefits You as a Creator
 
-1. Sign in to [app.osaas.io](https://app.osaas.io)
-2. Search for **ntfy**
-3. Click the service card and create a new instance
-4. Configure your instance and click **Create**
+**🚀 Zero Infrastructure Costs**  
+Your users get enterprise-grade hosting and scaling without you managing servers, paying hosting bills, or dealing with DevOps complexity. We handle the infrastructure so you can focus on what you do best - building great software.
 
-Your ntfy server will be available within seconds.
+**💰 Monetize Your Open Source Work**  
+Finally get paid for your contributions to the open source ecosystem. When users deploy your project through our platform, you automatically receive a share of the revenue. No complicated pricing models or payment processing required.
 
-## Why Eyevinn Open Source Cloud?
+**📈 Reach More Users**  
+Remove the biggest barrier to adoption - deployment complexity. Your project becomes instantly accessible to non-technical users and small teams who need your solution but lack the resources for self-hosting.
 
-Eyevinn Open Source Cloud is a cloud platform built entirely on open source software. We enable open source creators to monetize their projects while giving users the freedom to self-host.
+**🎯 Level the Playing Field**  
+Small and medium projects now have access to the same infrastructure capabilities as big tech companies. Your innovative tool can compete on features, not on who has the biggest infrastructure budget.
 
-- [osaas.io](https://www.osaas.io) - Learn more
-- [docs.osaas.io](https://docs.osaas.io) - Documentation
-- [GitHub](https://github.com/EyevinnOSC) - Our open source projects
-- [Slack](https://slack.osaas.io) - Join our community
+### How It Works
 
-## License
+1. **Claim Ownership**: Create your account on [osaas.io](https://www.osaas.io) and connect your GitHub account
+2. **Automatic Recognition**: We verify your ownership of this repository
+3. **Instant Revenue**: Start earning from every deployment of your project
+4. **Focus on Code**: Continue developing while we handle scaling, security, and operations
 
-ntfy is licensed under Apache-2.0 and GPL-2.0. See [LICENSE](LICENSE) and [LICENSE.GPLv2](LICENSE.GPLv2).
+### For Your Users
+
+Users pay only for what they use, getting professional-grade hosting without the complexity. They can deploy your project in minutes instead of hours or days, making your solution accessible to a broader audience.
+
+### Community & Support
+
+Join our vibrant community of open source creators:
+
+- **💬 [Slack Workspace](https://slack.osaas.io)** - Connect with other creators, get help, and share your experiences
+- **🐙 [GitHub](https://github.com/EyevinnOSC)** - Contribute to the platform and follow development updates  
+- **💼 [LinkedIn](https://www.linkedin.com/company/eyevinn-open-source-cloud/)** - Stay updated with news and announcements
+- **📚 [Documentation](https://docs.osaas.io)** - User guides and best practices
+
+### Join the Movement
+
+Help us democratize access to open source infrastructure and create a sustainable ecosystem where creators are rewarded for their contributions.
+
+**[Get Started →](https://www.osaas.io)**
+
+---
+
+*Eyevinn Open Source Cloud - Making open source more accessible, one deployment at a time.*
