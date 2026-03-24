@@ -1,0 +1,66 @@
+FROM golang:1.25-bookworm AS builder
+
+ARG VERSION=osc
+ARG NODE_MAJOR=20
+
+RUN apt-get update && apt-get install -y \
+       build-essential ca-certificates curl gnupg \
+    && mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_$NODE_MAJOR.x nodistro main" >> /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update \
+    && apt-get install -y nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Build web UI
+COPY web/package.json web/package-lock.json ./web/
+RUN cd web && npm ci
+COPY web ./web
+RUN cd web && npm run build \
+    && mv build/index.html build/app.html \
+    && rm -f build/config.js
+
+# Build Go binary (CGO required for SQLite)
+COPY go.mod go.sum main.go ./
+COPY assets ./assets
+COPY attachment ./attachment
+COPY client ./client
+COPY cmd ./cmd
+COPY db ./db
+COPY log ./log
+COPY message ./message
+COPY model ./model
+COPY payments ./payments
+COPY s3 ./s3
+COPY server ./server
+COPY user ./user
+COPY util ./util
+COPY webpush ./webpush
+
+# Move the web build into place and create placeholder docs dir
+RUN mv web/build server/site \
+    && mkdir -p server/docs \
+    && echo '<html><body>See <a href="https://docs.ntfy.sh">docs.ntfy.sh</a></body></html>' > server/docs/index.html
+
+RUN CGO_ENABLED=1 GOOS=linux go build \
+    -tags sqlite_omit_load_extension \
+    -ldflags "-s -w -X main.version=$VERSION" \
+    -o /ntfy .
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash ca-certificates tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /var/cache/ntfy/attachments /etc/ntfy
+
+COPY --from=builder /ntfy /usr/bin/ntfy
+COPY --chmod=755 osc-entrypoint.sh /usr/local/bin/osc-entrypoint.sh
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/osc-entrypoint.sh"]
+CMD ["ntfy", "serve"]
