@@ -17,13 +17,15 @@ if [ -n "$DATABASE_URL" ]; then
 fi
 
 # === Section 4: Persistent Storage Path Configuration ===
-# SQLite cache and auth files default to persistent volume at /var/cache/ntfy
-if [ -z "$NTFY_CACHE_FILE" ]; then
-  export NTFY_CACHE_FILE="/var/cache/ntfy/cache.db"
-fi
-
-if [ -z "$NTFY_AUTH_FILE" ]; then
-  export NTFY_AUTH_FILE="/var/cache/ntfy/auth.db"
+# ntfy treats file-based and database storage as mutually exclusive:
+# if DATABASE_URL is set, cache-file and auth-file must NOT be set.
+if [ -z "$DATABASE_URL" ]; then
+  if [ -z "$NTFY_CACHE_FILE" ]; then
+    export NTFY_CACHE_FILE="/var/cache/ntfy/cache.db"
+  fi
+  if [ -z "$NTFY_AUTH_FILE" ]; then
+    export NTFY_AUTH_FILE="/var/cache/ntfy/auth.db"
+  fi
 fi
 
 # attachment-cache-dir requires base-url to be set (ntfy enforces this)
