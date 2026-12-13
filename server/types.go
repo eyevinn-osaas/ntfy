@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 
+	"heckel.io/ntfy/v2/cluster"
 	"heckel.io/ntfy/v2/model"
 	"heckel.io/ntfy/v2/user"
 	"heckel.io/ntfy/v2/util"
@@ -27,6 +28,18 @@ type publishMessage struct {
 	Cache      string         `json:"cache"`    // use string as it defaults to true (or use &bool instead)
 	Firebase   string         `json:"firebase"` // use string as it defaults to true (or use &bool instead)
 	Delay      string         `json:"delay"`
+	Timezone   string         `json:"timezone"`
+}
+
+// dispatchOpts selects which delivery targets fire for a published message, beyond delivery
+// to local subscribers (see Server.dispatch)
+type dispatchOpts struct {
+	firebase bool   // Send to Firebase (if configured)
+	email    string // Send an email to this address (if a mailer is configured)
+	call     string // Call this phone number (if Twilio is configured)
+	upstream bool   // Forward a poll request to the upstream server (if configured)
+	webPush  bool   // Publish to web push endpoints (if configured)
+	async    bool   // Deliver to local subscribers in a goroutine, logging errors instead of returning them
 }
 
 // messageEncoder is a function that knows how to encode a message
@@ -133,7 +146,14 @@ type templateFile struct {
 }
 
 type apiHealthResponse struct {
-	Healthy bool `json:"healthy"`
+	Healthy bool         `json:"healthy"`
+	Role    cluster.Role `json:"role"`
+}
+
+type apiReadyResponse struct {
+	Ready    bool         `json:"ready"`
+	Role     cluster.Role `json:"role"`
+	Draining bool         `json:"draining,omitempty"`
 }
 
 type apiVersionResponse struct {
@@ -151,20 +171,24 @@ type apiUserAddOrUpdateRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	Hash     string `json:"hash"`
-	Tier     string `json:"tier"`
-	// Do not add 'role' here. We don't want to add admins via the API.
+	Tier     string `json:"tier"` // Tier code; apiTierReset ("-") removes the tier
+	Role     string `json:"role"` // Only honored over the admin socket; the network API refuses it (no admins via the API)
 }
 
 type apiUserResponse struct {
-	Username string                  `json:"username"`
-	Role     string                  `json:"role"`
-	Tier     string                  `json:"tier,omitempty"`
-	Grants   []*apiUserGrantResponse `json:"grants,omitempty"`
+	Username      string                  `json:"username"`
+	Role          string                  `json:"role"`
+	Tier          string                  `json:"tier,omitempty"`      // Tier code
+	TierName      string                  `json:"tier_name,omitempty"` // Display name, what the CLI prints
+	Provisioned   bool                    `json:"provisioned,omitempty"`
+	DefaultAccess string                  `json:"default_access,omitempty"` // Only on the "*" (everyone) entry: the server's auth-default-access
+	Grants        []*apiUserGrantResponse `json:"grants,omitempty"`
 }
 
 type apiUserGrantResponse struct {
-	Topic      string `json:"topic"` // This may be a pattern
-	Permission string `json:"permission"`
+	Topic       string `json:"topic"` // This may be a pattern
+	Permission  string `json:"permission"`
+	Provisioned bool   `json:"provisioned,omitempty"`
 }
 
 type apiUserDeleteRequest struct {
@@ -182,9 +206,65 @@ type apiAccessResetRequest struct {
 	Topic    string `json:"topic"`
 }
 
+type apiUsersTokensAddRequest struct {
+	Username string `json:"username"`
+	Label    string `json:"label"`
+	Expires  int64  `json:"expires"` // Unix seconds; 0 = never
+}
+
+type apiUsersTokensDeleteRequest struct {
+	Username string `json:"username"`
+	Token    string `json:"token"`
+}
+
+type apiUserTokenResponse struct {
+	Username    string `json:"username"`
+	Token       string `json:"token"`
+	Label       string `json:"label,omitempty"`
+	Expires     int64  `json:"expires"`               // Unix seconds; 0 = never
+	LastAccess  int64  `json:"last_access,omitempty"` // Unix seconds; omitted if never used
+	LastOrigin  string `json:"last_origin,omitempty"` // IP; omitted if never used
+	Provisioned bool   `json:"provisioned,omitempty"`
+}
+
+type apiUsersPasswordResetRequest struct {
+	Username  string `json:"username"`
+	SendEmail bool   `json:"send_email"`
+}
+
+type apiUsersPasswordResetResponse struct {
+	Link  string `json:"link"`
+	Email string `json:"email,omitempty"` // Address the link was sent to, if send_email was set
+}
+
+// apiAdminTier is used for both requests and responses of the admin tier API. Durations are in seconds.
+// The field names match the admin UI branch (user-management), so it can rebase onto this.
+type apiAdminTier struct {
+	ID                       string `json:"id,omitempty"` // Response only
+	Code                     string `json:"code"`
+	Name                     string `json:"name"`
+	MessagesLimit            int64  `json:"messages_limit"`
+	MessagesExpiryDuration   int64  `json:"messages_expiry_duration"`
+	EmailsLimit              int64  `json:"emails_limit"`
+	CallsLimit               int64  `json:"calls_limit"`
+	ReservationsLimit        int64  `json:"reservations_limit"`
+	AttachmentFileSizeLimit  int64  `json:"attachment_file_size_limit"`
+	AttachmentTotalSizeLimit int64  `json:"attachment_total_size_limit"`
+	AttachmentExpiryDuration int64  `json:"attachment_expiry_duration"`
+	AttachmentBandwidthLimit int64  `json:"attachment_bandwidth_limit"`
+	StripeMonthlyPriceID     string `json:"stripe_monthly_price_id,omitempty"`
+	StripeYearlyPriceID      string `json:"stripe_yearly_price_id,omitempty"`
+	Users                    int64  `json:"users"` // Response only: number of users on this tier
+}
+
+type apiAdminTierDeleteRequest struct {
+	Code string `json:"code"`
+}
+
 type apiAccountCreateRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+	Email    string `json:"email"` // Optional; if set (and SMTP configured), a verification link is sent
 }
 
 type apiAccountPasswordChangeRequest struct {
@@ -216,6 +296,14 @@ type apiAccountTokenResponse struct {
 	Provisioned bool   `json:"provisioned,omitempty"` // True if this token was provisioned by the server config
 }
 
+// apiAccountLoginResponse is the body of POST /v1/account/login: it authenticates a
+// username-or-email + password, mints a session token, and returns the token together with the
+// canonical username (which may differ from the identifier the user typed, e.g. a primary email).
+type apiAccountLoginResponse struct {
+	Token    string `json:"token"`
+	Username string `json:"username"`
+}
+
 type apiAccountPhoneNumberVerifyRequest struct {
 	Number  string `json:"number"`
 	Channel string `json:"channel"`
@@ -224,6 +312,31 @@ type apiAccountPhoneNumberVerifyRequest struct {
 type apiAccountPhoneNumberAddRequest struct {
 	Number string `json:"number"`
 	Code   string `json:"code"` // Only set when adding a phone number
+}
+
+// apiAccountEmailRequest carries an email address for the add/delete/set-primary/resend
+// endpoints (all of which identify an email by address in the JSON body).
+type apiAccountEmailRequest struct {
+	Email string `json:"email"`
+}
+
+// apiAccountEmailVerifyRequest carries the raw magic-link token submitted (unauthenticated)
+// from the verification landing page.
+type apiAccountEmailVerifyRequest struct {
+	Token string `json:"token"`
+}
+
+// apiAccountPasswordResetRequest is the body of the (unauthenticated) reset-request endpoint.
+// The identifier is a username or a primary email address.
+type apiAccountPasswordResetRequest struct {
+	Identifier string `json:"identifier"`
+}
+
+// apiAccountPasswordResetConfirmRequest is the body of the (unauthenticated) reset-confirm
+// endpoint, submitted from the set-new-password landing page.
+type apiAccountPasswordResetConfirmRequest struct {
+	Token    string `json:"token"`
+	Password string `json:"password"`
 }
 
 type apiAccountTier struct {
@@ -255,11 +368,21 @@ type apiAccountStats struct {
 	ReservationsRemaining        int64 `json:"reservations_remaining"`
 	AttachmentTotalSize          int64 `json:"attachment_total_size"`
 	AttachmentTotalSizeRemaining int64 `json:"attachment_total_size_remaining"`
+	ResetAt                      int64 `json:"reset_at"` // Unix seconds: when the daily counts start over (see limit.Service.ResetAt)
 }
 
 type apiAccountReservation struct {
 	Topic    string `json:"topic"`
 	Everyone string `json:"everyone"`
+}
+
+// apiAccountEmailInfo describes one email address on the account, as returned by GET /v1/account.
+// Verified addresses have pending=false; exactly one verified address may be primary (the
+// recovery email). Pending addresses are awaiting a magic-link click and are never primary.
+type apiAccountEmailInfo struct {
+	Address string `json:"address"`
+	Primary bool   `json:"primary,omitempty"`
+	Pending bool   `json:"pending,omitempty"`
 }
 
 type apiAccountBilling struct {
@@ -277,11 +400,14 @@ type apiAccountResponse struct {
 	SyncTopic     string                     `json:"sync_topic,omitempty"`
 	Provisioned   bool                       `json:"provisioned,omitempty"`
 	Language      string                     `json:"language,omitempty"`
+	DateFormat    string                     `json:"date_format,omitempty"`
+	TimeFormat    string                     `json:"time_format,omitempty"`
 	Notification  *user.NotificationPrefs    `json:"notification,omitempty"`
 	Subscriptions []*user.Subscription       `json:"subscriptions,omitempty"`
 	Reservations  []*apiAccountReservation   `json:"reservations,omitempty"`
 	Tokens        []*apiAccountTokenResponse `json:"tokens,omitempty"`
 	PhoneNumbers  []string                   `json:"phone_numbers,omitempty"`
+	Emails        []*apiAccountEmailInfo     `json:"emails,omitempty"`
 	Tier          *apiAccountTier            `json:"tier,omitempty"`
 	Limits        *apiAccountLimits          `json:"limits,omitempty"`
 	Stats         *apiAccountStats           `json:"stats,omitempty"`
@@ -294,20 +420,21 @@ type apiAccountReservationRequest struct {
 }
 
 type apiConfigResponse struct {
-	BaseURL            string   `json:"base_url"`
-	AppRoot            string   `json:"app_root"`
-	EnableLogin        bool     `json:"enable_login"`
-	RequireLogin       bool     `json:"require_login"`
-	EnableSignup       bool     `json:"enable_signup"`
-	EnablePayments     bool     `json:"enable_payments"`
-	EnableCalls        bool     `json:"enable_calls"`
-	EnableEmails       bool     `json:"enable_emails"`
-	EnableReservations bool     `json:"enable_reservations"`
-	EnableWebPush      bool     `json:"enable_web_push"`
-	BillingContact     string   `json:"billing_contact"`
-	WebPushPublicKey   string   `json:"web_push_public_key"`
-	DisallowedTopics   []string `json:"disallowed_topics"`
-	ConfigHash         string   `json:"config_hash"`
+	BaseURL             string   `json:"base_url"`
+	AppRoot             string   `json:"app_root"`
+	EnableLogin         bool     `json:"enable_login"`
+	RequireLogin        bool     `json:"require_login"`
+	EnableSignup        bool     `json:"enable_signup"`
+	EnablePayments      bool     `json:"enable_payments"`
+	EnableCalls         bool     `json:"enable_calls"`
+	EnableEmails        bool     `json:"enable_emails"`
+	EnableResetPassword bool     `json:"enable_reset_password"`
+	EnableReservations  bool     `json:"enable_reservations"`
+	EnableWebPush       bool     `json:"enable_web_push"`
+	BillingContact      string   `json:"billing_contact"`
+	WebPushPublicKey    string   `json:"web_push_public_key"`
+	DisallowedTopics    []string `json:"disallowed_topics"`
+	ConfigHash          string   `json:"config_hash"`
 }
 
 type apiAccountBillingPrices struct {
@@ -370,6 +497,34 @@ type apiStripeSubscriptionUpdatedEvent struct {
 type apiStripeSubscriptionDeletedEvent struct {
 	ID       string `json:"id"`
 	Customer string `json:"customer"`
+}
+
+type apiDeviceRequest struct {
+	ID         string            `json:"id,omitempty"`
+	FCMToken   string            `json:"fcm_token"`
+	Platform   string            `json:"platform"`
+	Version    string            `json:"version"`
+	MutedUntil int64             `json:"muted_until,omitempty"`
+	Topics     []*apiDeviceTopic `json:"topics"`
+}
+
+type apiDeviceTopic struct {
+	Topic       string `json:"topic"`
+	MutedUntil  int64  `json:"muted_until,omitempty"`
+	MinPriority int    `json:"min_priority,omitempty"`
+}
+
+type apiDeviceResponse struct {
+	Success         bool                      `json:"success"`
+	ID              string                    `json:"id"`
+	FCMTopics       bool                      `json:"fcm_topics"`
+	Rejected        []*apiDeviceRejectedTopic `json:"rejected"`
+	RefreshInterval int64                     `json:"refresh_interval"`
+}
+
+type apiDeviceRejectedTopic struct {
+	Topic string `json:"topic"`
+	Code  int    `json:"code"`
 }
 
 type apiWebPushUpdateSubscriptionRequest struct {

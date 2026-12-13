@@ -9,16 +9,18 @@ import (
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
+	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
 
+	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
 	"github.com/microcosm-cc/bluemonday"
+	"heckel.io/ntfy/v2/metrics"
 	"heckel.io/ntfy/v2/model"
 )
 
@@ -29,6 +31,11 @@ var (
 	errTooManyRecipients      = errors.New("too many recipients")
 	errMultipartNestedTooDeep = errors.New("multipart message nested too deep")
 	errUnsupportedContentType = errors.New("unsupported content type")
+	errSMTPServiceUnavailable = &smtp.SMTPError{ // 4xx: temporary, so the sending mail server retries instead of bouncing
+		Code:         451,
+		EnhancedCode: smtp.EnhancedCode{4, 3, 2},
+		Message:      "Service temporarily unavailable, please try again later",
+	}
 )
 
 var (
@@ -50,8 +57,10 @@ type smtpBackend struct {
 	mu      sync.Mutex
 }
 
-var _ smtp.Backend = (*smtpBackend)(nil)
-var _ smtp.Session = (*smtpSession)(nil)
+var (
+	_ smtp.Backend     = (*smtpBackend)(nil)
+	_ smtp.AuthSession = (*smtpSession)(nil)
+)
 
 func newMailBackend(conf *Config, handler func(http.ResponseWriter, *http.Request)) *smtpBackend {
 	return &smtpBackend{
@@ -81,12 +90,17 @@ type smtpSession struct {
 	mu        sync.Mutex
 }
 
-func (s *smtpSession) AuthPlain(username, password string) error {
-	logem(s.conn).Field("smtp_username", username).Debug("AUTH PLAIN (with username %s)", username)
-	s.mu.Lock()
-	s.basicAuth = base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%s:%s", username, password)))
-	s.mu.Unlock()
-	return nil
+func (s *smtpSession) AuthMechanisms() []string {
+	return []string{sasl.Plain}
+}
+
+func (s *smtpSession) Auth(mech string) (sasl.Server, error) {
+	if mech != sasl.Plain {
+		return nil, smtp.ErrAuthUnknownMechanism
+	}
+	return sasl.NewPlainServer(func(identity, username, password string) error {
+		return s.authPlain(username, password)
+	}), nil
 }
 
 func (s *smtpSession) Mail(from string, opts *smtp.MailOptions) error {
@@ -94,7 +108,7 @@ func (s *smtpSession) Mail(from string, opts *smtp.MailOptions) error {
 	return nil
 }
 
-func (s *smtpSession) Rcpt(to string) error {
+func (s *smtpSession) Rcpt(to string, opts *smtp.RcptOptions) error {
 	logem(s.conn).Field("smtp_rcpt_to", to).Debug("RCPT TO: %s", to)
 	return s.withFailCount(func() error {
 		token := ""
@@ -142,6 +156,7 @@ func (s *smtpSession) Data(r io.Reader) error {
 		if err != nil {
 			return err
 		}
+		b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")) // go-smtp passes DATA through as-is, with SMTP's CRLF line endings
 		ev := logem(s.conn)
 		if ev.IsTrace() {
 			ev.Field("smtp_data", string(b)).Trace("DATA")
@@ -180,16 +195,16 @@ func (s *smtpSession) Data(r io.Reader) error {
 		s.backend.mu.Lock()
 		s.backend.success++
 		s.backend.mu.Unlock()
-		minc(metricEmailsReceivedSuccess)
+		metrics.EmailsReceivedSuccess.Inc()
 		return nil
 	})
 }
 
 func (s *smtpSession) publishMessage(m *model.Message) error {
-	// Extract remote address (for rate limiting)
-	remoteAddr, _, err := net.SplitHostPort(s.conn.Conn().RemoteAddr().String())
+	// Extract remote address (for rate limiting); a TCP connection always has one
+	remoteAddr, err := netip.ParseAddrPort(s.conn.Conn().RemoteAddr().String())
 	if err != nil {
-		remoteAddr = s.conn.Conn().RemoteAddr().String()
+		return err
 	}
 	// Call HTTP handler with fake HTTP request
 	url := fmt.Sprintf("%s/%s", s.backend.config.BaseURL, m.Topic)
@@ -197,9 +212,9 @@ func (s *smtpSession) publishMessage(m *model.Message) error {
 	if err != nil {
 		return err
 	}
-	req.RequestURI = "/" + m.Topic                                    // just for the logs
-	req.RemoteAddr = remoteAddr                                       // rate limiting!!
-	req.Header.Set(s.backend.config.ProxyForwardedHeader, remoteAddr) // Set X-Forwarded-For header
+	req.RequestURI = "/" + m.Topic                                                    // just for the logs
+	req.RemoteAddr = remoteAddr.String()                                              // rate limiting!! (needs ip:port, see extractIPAddress)
+	req.Header.Set(s.backend.config.ProxyForwardedHeader, remoteAddr.Addr().String()) // Set X-Forwarded-For header
 	if m.Title != "" {
 		req.Header.Set("Title", m.Title)
 	}
@@ -210,7 +225,9 @@ func (s *smtpSession) publishMessage(m *model.Message) error {
 	}
 	rr := httptest.NewRecorder()
 	s.backend.handler(rr, req)
-	if rr.Code != http.StatusOK {
+	if rr.Code == http.StatusServiceUnavailable {
+		return errSMTPServiceUnavailable // Draining: the sender retries, e.g. with the next MX
+	} else if rr.Code != http.StatusOK {
 		return errors.New("error: " + rr.Body.String())
 	}
 	return nil
@@ -229,6 +246,15 @@ func (s *smtpSession) Logout() error {
 	return nil
 }
 
+// authPlain stores the AUTH PLAIN credentials; they are checked when the message is published
+func (s *smtpSession) authPlain(username, password string) error {
+	logem(s.conn).Field("smtp_username", username).Debug("AUTH PLAIN (with username %s)", username)
+	s.mu.Lock()
+	s.basicAuth = base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%s:%s", username, password)))
+	s.mu.Unlock()
+	return nil
+}
+
 func (s *smtpSession) withFailCount(fn func() error) error {
 	err := fn()
 	s.backend.mu.Lock()
@@ -238,7 +264,7 @@ func (s *smtpSession) withFailCount(fn func() error) error {
 		// We do not want to spam the log with WARN messages.
 		logem(s.conn).Err(err).Debug("Incoming mail error")
 		s.backend.failure++
-		minc(metricEmailsReceivedFailure)
+		metrics.EmailsReceivedFailure.Inc()
 	}
 	return err
 }

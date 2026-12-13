@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5" //nolint:gosec // MD5 is required by the S3 protocol for Content-MD5 headers
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
@@ -61,7 +62,11 @@ type Client struct {
 func New(config *Config) *Client {
 	httpClient := config.HTTPClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		if config.DisableHTTP2 {
+			httpClient = newHTTP1Client()
+		} else {
+			httpClient = http.DefaultClient
+		}
 	}
 	return &Client{
 		config: config,
@@ -76,8 +81,8 @@ func New(config *Config) *Client {
 // single PUT request without buffering. The read is limited to untrustedLength bytes;
 // any extra data in the body is ignored. If the body is shorter than claimed, the upload fails.
 //
-// Otherwise (untrustedLength <= 0 or > 5 GB), the first 5 MB are buffered to decide
-// between a simple PUT and multipart upload.
+// Otherwise (untrustedLength <= 0 or > 5 GB), up to the first 5 MB are buffered to decide
+// between a simple PUT and multipart upload. The buffer grows only as data arrives.
 //
 // See https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html
 // and https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html
@@ -87,15 +92,14 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.Reader, untr
 		// untrustedLength bytes, and any extra data in body is ignored.
 		return c.putObject(ctx, key, io.LimitReader(body, untrustedLength), untrustedLength)
 	}
-	// Buffered path: read first 5 MB to decide simple vs multipart
-	first := make([]byte, partSize)
-	n, err := io.ReadFull(body, first)
-	if errors.Is(err, io.ErrUnexpectedEOF) || err == io.EOF {
-		return c.putObject(ctx, key, bytes.NewReader(first[:n]), int64(n))
+	// Buffered path: read up to the first 5 MB to decide simple vs multipart
+	buf := &partBuffer{}
+	if err := buf.fill(body); errors.Is(err, io.EOF) {
+		return c.putObject(ctx, key, buf.reader(), int64(buf.size))
 	} else if err != nil {
 		return fmt.Errorf("error reading object %s from client: %w", key, err)
 	}
-	return c.putObjectMultipart(ctx, key, io.MultiReader(bytes.NewReader(first), body))
+	return c.putObjectMultipart(ctx, key, buf, body)
 }
 
 // putObject uploads a body with known size using a simple PUT with UNSIGNED-PAYLOAD.
@@ -299,4 +303,21 @@ func (c *Client) do(ctx context.Context, op, method, reqURL string, body []byte,
 		return nil, parseErrorFromBytes(resp.StatusCode, respBody)
 	}
 	return respBody, nil
+}
+
+// newHTTP1Client creates an HTTP client that forces HTTP/1.1 by disabling HTTP/2
+// ALPN negotiation. This works around HTTP/2 stream errors with some S3-compatible
+// providers (e.g. DigitalOcean Spaces) that can cause non-retryable failures on
+// streaming uploads when the server resets the stream mid-transfer.
+// See https://github.com/rclone/rclone/issues/4673, https://github.com/golang/go/issues/42777
+func newHTTP1Client() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+			ForceAttemptHTTP2: false,
+			TLSNextProto:      make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		},
+	}
 }

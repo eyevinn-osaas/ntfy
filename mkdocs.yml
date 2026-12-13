@@ -7,6 +7,10 @@ repo_name: binwiederhier/ntfy
 repo_url: https://github.com/binwiederhier/ntfy
 edit_uri: blob/main/docs/
 
+# Internal developer docs stay in the repo, off docs.ntfy.sh
+exclude_docs: |
+  internal/
+
 theme:
   name: material
   font: false
@@ -44,9 +48,11 @@ extra_javascript:
   - static/js/extra.js
   - static/js/bcrypt.js
   - static/js/config-generator.js
+  - static/js/topic-generator.js
 extra_css:
   - static/css/extra.css
   - static/css/config-generator.css
+  - static/css/topic-generator.css
 
 markdown_extensions:
   - admonition
@@ -103,6 +109,7 @@ nav:
       - "Deprecation notices": deprecations.md
       - "Development": develop.md
       - "Contributing": contributing.md
+      - "AI policy": ai-policy.md
       - "Privacy policy": privacy.md
       - "Terms of Service": terms.md
       - "Contact": contact.md

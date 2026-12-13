@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/netip"
@@ -23,6 +24,30 @@ func TestRandomString(t *testing.T) {
 	require.Equal(t, 10, len(s2))
 	require.Equal(t, 12, len(s3))
 	require.NotEqual(t, s1, s2)
+}
+
+// TestRandomString_CSPRNG guards the crypto/rand-backed generator: every character must come
+// from the expected charset (rejection sampling correctness) and a large batch must be unique
+// (no clock-seeded PRNG collapsing to a predictable stream).
+func TestRandomString_CSPRNG(t *testing.T) {
+	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	seen := make(map[string]bool)
+	charCounts := make(map[rune]int)
+	for i := 0; i < 5000; i++ {
+		s := RandomString(48)
+		require.Equal(t, 48, len(s))
+		require.False(t, seen[s], "duplicate random string generated")
+		seen[s] = true
+		for _, c := range s {
+			require.Contains(t, charset, string(c))
+			charCounts[c]++
+		}
+	}
+	// Every charset character should appear at least once across 5000*48 draws; a heavily
+	// biased or broken generator would leave gaps.
+	for _, c := range charset {
+		require.Greater(t, charCounts[c], 0, "character %q never appeared", string(c))
+	}
 }
 
 func TestFileExists(t *testing.T) {
@@ -53,6 +78,12 @@ func TestContains(t *testing.T) {
 func TestContainsAll(t *testing.T) {
 	require.True(t, ContainsAll([]int{1, 2, 3}, []int{2, 3}))
 	require.False(t, ContainsAll([]int{1, 1}, []int{1, 2}))
+}
+
+func TestDedup(t *testing.T) {
+	require.Equal(t, []string{"b", "a", "c"}, Dedup([]string{"b", "a", "b", "c", "a"}))
+	require.Equal(t, []int{1, 2}, Dedup([]int{1, 1, 2}))
+	require.Empty(t, Dedup([]string{}))
 }
 
 func TestContainsIP(t *testing.T) {
@@ -126,6 +157,33 @@ func TestParseSize_10kLowerCaseSuccess(t *testing.T) {
 	require.Equal(t, int64(10*1024), s)
 }
 
+func TestParseSize_Terabytes(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		size  int64
+	}{
+		{"1T", 1 << 40},
+		{"10t", 10 << 40},
+		{"0T", 0},
+		{"8388607T", 8388607 << 40},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			s, err := ParseSize(tc.input)
+			require.NoError(t, err)
+			require.Equal(t, tc.size, s)
+		})
+	}
+}
+
+func TestParseSize_TerabyteOverflow(t *testing.T) {
+	for _, input := range []string{"8388608T", "16777216t", "9223372036854775807T"} {
+		t.Run(input, func(t *testing.T) {
+			_, err := ParseSize(input)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestParseSize_FailureInvalid(t *testing.T) {
 	_, err := ParseSize("not a size")
 	require.Error(t, err)
@@ -140,6 +198,7 @@ func TestFormatSize(t *testing.T) {
 		{10 * 1024, "10K"},
 		{10 * 1024 * 1024, "10M"},
 		{10 * 1024 * 1024 * 1024, "10G"},
+		{1024 * 1024 * 1024 * 1024, "1T"},
 	}
 	for _, value := range values {
 		require.Equal(t, value.expected, FormatSize(value.size))
@@ -274,4 +333,19 @@ func TestMaybeMarshalJSON(t *testing.T) {
 	require.Equal(t, "<cannot serialize>", MaybeMarshalJSON(func() {}))
 	require.Equal(t, `"`+strings.Repeat("x", 4999), MaybeMarshalJSON(strings.Repeat("x", 6000)))
 
+}
+
+func TestEncodeJSON(t *testing.T) {
+	// HTML-significant characters (<, >, &) must NOT be escaped, see #1511
+	var buf bytes.Buffer
+	require.Nil(t, EncodeJSON(&buf, map[string]string{"message": "<b>a&b</b>"}))
+	require.Equal(t, `{"message":"<b>a&b</b>"}`+"\n", buf.String())
+}
+
+func TestMaxTime(t *testing.T) {
+	a := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	b := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	require.Equal(t, b, MaxTime(a, b))
+	require.Equal(t, b, MaxTime(b, a, time.Time{}))
+	require.True(t, MaxTime().IsZero())
 }

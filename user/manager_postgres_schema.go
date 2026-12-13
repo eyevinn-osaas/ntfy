@@ -1,8 +1,7 @@
 package user
 
 import (
-	"database/sql"
-	"fmt"
+	"heckel.io/ntfy/v2/db/schema"
 )
 
 // Initial PostgreSQL schema
@@ -72,42 +71,143 @@ const (
 			phone_number TEXT NOT NULL,
 			PRIMARY KEY (user_id, phone_number)
 		);
-		CREATE TABLE IF NOT EXISTS schema_version (
-			store TEXT PRIMARY KEY,
-			version INT NOT NULL
+		CREATE TABLE IF NOT EXISTS user_email (
+			user_id TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+			email TEXT NOT NULL,
+			is_primary BOOLEAN NOT NULL DEFAULT FALSE,
+			PRIMARY KEY (user_id, email)
 		);
+		CREATE UNIQUE INDEX idx_user_email_primary_user ON user_email (user_id) WHERE is_primary;
+		CREATE UNIQUE INDEX idx_user_email_primary_addr ON user_email (email) WHERE is_primary;
+		CREATE TABLE IF NOT EXISTS user_magic_link (
+			token_hash TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			user_id TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+			email TEXT,
+			expires BIGINT NOT NULL,
+			created BIGINT NOT NULL,
+			PRIMARY KEY (token_hash)
+		);
+		CREATE INDEX idx_magic_link_user_kind ON user_magic_link (user_id, kind);
 		INSERT INTO "user" (id, user_name, pass, role, sync_topic, provisioned, created)
 		VALUES ('` + everyoneID + `', '*', '', 'anonymous', '', false, EXTRACT(EPOCH FROM NOW())::BIGINT)
 		ON CONFLICT (id) DO NOTHING;
 	`
 )
 
-// Schema table management queries for Postgres
 const (
-	postgresCurrentSchemaVersion     = 6
-	postgresSelectSchemaVersionQuery = `SELECT version FROM schema_version WHERE store = 'user'`
-	postgresInsertSchemaVersionQuery = `INSERT INTO schema_version (store, version) VALUES ('user', $1)`
+	postgresMigrate6To7UpdateQueries = `
+		CREATE TABLE IF NOT EXISTS user_email (
+			user_id TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+			email TEXT NOT NULL,
+			PRIMARY KEY (user_id, email)
+		);
+	`
+
+	// 7 -> 8: primary (recovery) email + magic-link table for verification/reset.
+	// No backfill -- existing verified emails stay non-primary.
+	postgresMigrate7To8UpdateQueries = `
+		ALTER TABLE user_email ADD COLUMN is_primary BOOLEAN NOT NULL DEFAULT FALSE;
+		CREATE UNIQUE INDEX idx_user_email_primary_user ON user_email (user_id) WHERE is_primary;
+		CREATE UNIQUE INDEX idx_user_email_primary_addr ON user_email (email) WHERE is_primary;
+		CREATE TABLE IF NOT EXISTS user_magic_link (
+			token_hash TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			user_id TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+			email TEXT,
+			expires BIGINT NOT NULL,
+			created BIGINT NOT NULL,
+			PRIMARY KEY (token_hash)
+		);
+		CREATE INDEX idx_magic_link_user_kind ON user_magic_link (user_id, kind);
+	`
 )
 
-func setupPostgres(db *sql.DB) error {
-	var schemaVersion int
-	err := db.QueryRow(postgresSelectSchemaVersionQuery).Scan(&schemaVersion)
-	if err != nil {
-		return setupNewPostgres(db)
-	}
-	if schemaVersion > postgresCurrentSchemaVersion {
-		return fmt.Errorf("unexpected schema version: version %d is higher than current version %d", schemaVersion, postgresCurrentSchemaVersion)
-	}
-	// Note: PostgreSQL migrations will be added when needed
-	return nil
-}
+// The usage table holds the daily usage counts, one row per key, reused across the key's 24h
+// periods (see package limit, which reads and writes it). It lives in the user schema so it shares
+// its migrations; in a cluster, every node uses it.
+const (
+	postgresCreateUsageTableQuery = `
+		CREATE TABLE IF NOT EXISTS usage (
+			key TEXT NOT NULL PRIMARY KEY,
+			period_start BIGINT NOT NULL,
+			messages BIGINT NOT NULL DEFAULT 0,
+			emails BIGINT NOT NULL DEFAULT 0,
+			calls BIGINT NOT NULL DEFAULT 0,
+			updated_at BIGINT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_usage_updated_at ON usage (updated_at);
+	`
 
-func setupNewPostgres(db *sql.DB) error {
-	if _, err := db.Exec(postgresCreateTablesQueries); err != nil {
-		return err
+	// 9 -> 10: The usage table replaces the stats_* columns, which stay in the schema but are
+	// zeroed, so nothing reads their stale numbers
+	postgresMigrate9To10UpdateQueries = postgresCreateUsageTableQuery + `
+		UPDATE "user" SET stats_messages = 0, stats_emails = 0, stats_calls = 0;
+	`
+)
+
+// The topic table is the topics' cluster-wide state (see package topic, which reads and writes it)
+const (
+	postgresCreateTopicTableQuery = `
+		CREATE TABLE IF NOT EXISTS topic (
+			topic TEXT NOT NULL PRIMARY KEY,
+			rate_visitor_user_id TEXT NOT NULL,
+			rate_visitor_ip TEXT NOT NULL,
+			first_seen_at BIGINT NOT NULL,
+			subscribed_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_topic_updated_at ON topic (updated_at);
+	`
+
+	// 10 -> 11: The topic table
+	postgresMigrate10To11UpdateQueries = postgresCreateTopicTableQuery
+)
+
+// The device tables are the registry for token-based Firebase delivery (see package device, which reads and writes them)
+const (
+	postgresCreateDeviceTablesQuery = `
+		CREATE TABLE IF NOT EXISTS device (
+			id TEXT PRIMARY KEY,
+			fcm_token TEXT NOT NULL UNIQUE,
+			platform TEXT NOT NULL,
+			version TEXT NOT NULL,
+			user_id TEXT NOT NULL DEFAULT '',
+			user_token TEXT NOT NULL DEFAULT '',
+			last_ip TEXT NOT NULL,
+			muted_until BIGINT NOT NULL DEFAULT 0,
+			fcm_topics BOOLEAN NOT NULL DEFAULT FALSE,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_device_user_id ON device (user_id);
+		CREATE INDEX IF NOT EXISTS idx_device_user_token ON device (user_token);
+		CREATE INDEX IF NOT EXISTS idx_device_updated_at ON device (updated_at);
+		CREATE TABLE IF NOT EXISTS device_topic (
+			device_id TEXT NOT NULL REFERENCES device (id) ON DELETE CASCADE,
+			topic TEXT NOT NULL,
+			muted_until BIGINT NOT NULL DEFAULT 0,
+			min_priority INT NOT NULL DEFAULT 1,
+			PRIMARY KEY (device_id, topic)
+		);
+		CREATE INDEX IF NOT EXISTS idx_device_topic_topic ON device_topic (topic);
+	`
+
+	// 11 -> 12: The device tables
+	postgresMigrate11To12UpdateQueries = postgresCreateDeviceTablesQuery
+)
+
+var (
+	postgresCreateTables = schema.AsMigrateFunc(postgresCreateTablesQueries + postgresCreateUsageTableQuery + postgresCreateTopicTableQuery + postgresCreateDeviceTablesQuery)
+
+	// postgresMigrations maps a schema version to the migration upgrading it to the next
+	// version. Always append migrations at the end, never insert in the middle.
+	postgresMigrations = schema.Migrations{
+		{From: 6, To: 7}:   schema.Query(postgresMigrate6To7UpdateQueries),
+		{From: 7, To: 8}:   schema.Query(postgresMigrate7To8UpdateQueries),
+		{From: 8, To: 9}:   schema.Nop, // 8 -> 9 repairs a SQLite-only foreign key defect; nothing to do on Postgres
+		{From: 9, To: 10}:  schema.Query(postgresMigrate9To10UpdateQueries),
+		{From: 10, To: 11}: schema.Query(postgresMigrate10To11UpdateQueries),
+		{From: 11, To: 12}: schema.Query(postgresMigrate11To12UpdateQueries),
 	}
-	if _, err := db.Exec(postgresInsertSchemaVersionQuery, postgresCurrentSchemaVersion); err != nil {
-		return err
-	}
-	return nil
-}
+)

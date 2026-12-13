@@ -1,6 +1,7 @@
 package webpush_test
 
 import (
+	"database/sql"
 	"fmt"
 	"net/netip"
 	"path/filepath"
@@ -13,6 +14,127 @@ import (
 )
 
 const testWebPushEndpoint = "https://updates.push.services.mozilla.com/wpush/v1/AAABBCCCDDEEEFFF"
+
+// Schema layout as written by ntfy releases before the db/schema framework; used to verify
+// that existing databases open cleanly without an adoption step
+const (
+	testPreFrameworkSQLiteSchema = `
+		CREATE TABLE subscription (
+			id TEXT PRIMARY KEY,
+			endpoint TEXT NOT NULL,
+			key_auth TEXT NOT NULL,
+			key_p256dh TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			subscriber_ip TEXT NOT NULL,
+			updated_at INT NOT NULL,
+			warned_at INT NOT NULL DEFAULT 0
+		);
+		CREATE UNIQUE INDEX idx_endpoint ON subscription (endpoint);
+		CREATE INDEX idx_subscriber_ip ON subscription (subscriber_ip);
+		CREATE TABLE subscription_topic (
+			subscription_id TEXT NOT NULL,
+			topic TEXT NOT NULL,
+			PRIMARY KEY (subscription_id, topic),
+			FOREIGN KEY (subscription_id) REFERENCES subscription (id) ON DELETE CASCADE
+		);
+		CREATE INDEX idx_topic ON subscription_topic (topic);
+		CREATE TABLE schemaVersion (id INT PRIMARY KEY, version INT NOT NULL);
+		INSERT INTO schemaVersion VALUES (1, 1);
+	`
+	testPreFrameworkPostgresSchema = `
+		CREATE TABLE webpush_subscription (
+			id TEXT PRIMARY KEY,
+			endpoint TEXT NOT NULL UNIQUE,
+			key_auth TEXT NOT NULL,
+			key_p256dh TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			subscriber_ip TEXT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			warned_at BIGINT NOT NULL DEFAULT 0
+		);
+		CREATE INDEX idx_webpush_subscriber_ip ON webpush_subscription (subscriber_ip);
+		CREATE INDEX idx_webpush_updated_at ON webpush_subscription (updated_at);
+		CREATE INDEX idx_webpush_user_id ON webpush_subscription (user_id);
+		CREATE TABLE webpush_subscription_topic (
+			subscription_id TEXT NOT NULL REFERENCES webpush_subscription (id) ON DELETE CASCADE,
+			topic TEXT NOT NULL,
+			PRIMARY KEY (subscription_id, topic)
+		);
+		CREATE INDEX idx_webpush_topic ON webpush_subscription_topic (topic);
+		CREATE TABLE schema_version (store TEXT PRIMARY KEY, version INT NOT NULL);
+		INSERT INTO schema_version (store, version) VALUES ('webpush', 1);
+	`
+)
+
+// TestStoreSchemaEquivalence verifies that a database adopted from the pre-framework layout is
+// structurally identical to a freshly created one: same tables, columns, indexes and keys.
+func TestStoreSchemaEquivalence(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		freshFile := filepath.Join(t.TempDir(), "fresh.db")
+		fresh, err := webpush.NewSQLiteStore(freshFile, "")
+		require.Nil(t, err)
+		defer fresh.Close()
+		migratedFile := filepath.Join(t.TempDir(), "migrated.db")
+		d, err := sql.Open("sqlite3", migratedFile)
+		require.Nil(t, err)
+		_, err = d.Exec(testPreFrameworkSQLiteSchema)
+		require.Nil(t, err)
+		require.Nil(t, d.Close())
+		migrated, err := webpush.NewSQLiteStore(migratedFile, "")
+		require.Nil(t, err)
+		defer migrated.Close()
+		freshDB, err := sql.Open("sqlite3", freshFile)
+		require.Nil(t, err)
+		defer freshDB.Close()
+		migratedDB, err := sql.Open("sqlite3", migratedFile)
+		require.Nil(t, err)
+		defer migratedDB.Close()
+		require.Equal(t, dbtest.SQLiteSchema(t, freshDB), dbtest.SQLiteSchema(t, migratedDB))
+	})
+	t.Run("postgres", func(t *testing.T) {
+		freshDB := dbtest.CreateTestPostgres(t)
+		_, err := webpush.NewPostgresStore(freshDB)
+		require.Nil(t, err)
+		migratedDB := dbtest.CreateTestPostgres(t)
+		_, err = migratedDB.Exec(testPreFrameworkPostgresSchema)
+		require.Nil(t, err)
+		_, err = webpush.NewPostgresStore(migratedDB)
+		require.Nil(t, err)
+		require.Equal(t, dbtest.PostgresSchema(t, freshDB), dbtest.PostgresSchema(t, migratedDB))
+	})
+}
+
+func TestStoreSQLiteOpensExistingDatabase(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "webpush.db")
+	d, err := sql.Open("sqlite3", filename)
+	require.Nil(t, err)
+	_, err = d.Exec(testPreFrameworkSQLiteSchema)
+	require.Nil(t, err)
+	require.Nil(t, d.Close())
+	store, err := webpush.NewSQLiteStore(filename, "")
+	require.Nil(t, err)
+	defer store.Close()
+	requireStoreUsable(t, store)
+}
+
+func TestStorePostgresOpensExistingDatabase(t *testing.T) {
+	testDB := dbtest.CreateTestPostgres(t)
+	_, err := testDB.Exec(testPreFrameworkPostgresSchema)
+	require.Nil(t, err)
+	store, err := webpush.NewPostgresStore(testDB)
+	require.Nil(t, err)
+	requireStoreUsable(t, store)
+}
+
+func requireStoreUsable(t *testing.T, store *webpush.Store) {
+	t.Helper()
+	err := store.UpsertSubscription(testWebPushEndpoint, "auth-key", "p256dh-key", "u_1234", netip.MustParseAddr("1.2.3.4"), []string{"mytopic"})
+	require.Nil(t, err)
+	subs, err := store.SubscriptionsForTopic("mytopic")
+	require.Nil(t, err)
+	require.Len(t, subs, 1)
+	require.Equal(t, testWebPushEndpoint, subs[0].Endpoint)
+}
 
 func forEachBackend(t *testing.T, f func(t *testing.T, store *webpush.Store)) {
 	t.Run("sqlite", func(t *testing.T) {
@@ -110,8 +232,8 @@ func TestStoreUpsertSubscriptionUpdateFields(t *testing.T) {
 		require.Equal(t, "p256dh-key", subs[0].P256dh)
 		require.Equal(t, "u_1234", subs[0].UserID)
 
-		// Re-upsert the same endpoint with different auth, p256dh, and userID
-		require.Nil(t, store.UpsertSubscription(testWebPushEndpoint, "new-auth", "new-p256dh", "u_5678", netip.MustParseAddr("1.2.3.4"), []string{"topic1"}))
+		// Re-upsert the same endpoint as the same user, with different auth and p256dh
+		require.Nil(t, store.UpsertSubscription(testWebPushEndpoint, "new-auth", "new-p256dh", "u_1234", netip.MustParseAddr("1.2.3.4"), []string{"topic1"}))
 
 		subs, err = store.SubscriptionsForTopic("topic1")
 		require.Nil(t, err)
@@ -119,6 +241,14 @@ func TestStoreUpsertSubscriptionUpdateFields(t *testing.T) {
 		require.Equal(t, testWebPushEndpoint, subs[0].Endpoint)
 		require.Equal(t, "new-auth", subs[0].Auth)
 		require.Equal(t, "new-p256dh", subs[0].P256dh)
+		require.Equal(t, "u_1234", subs[0].UserID)
+
+		// Re-upsert with the same auth key as another user (e.g. after logging in as someone else)
+		require.Nil(t, store.UpsertSubscription(testWebPushEndpoint, "new-auth", "new-p256dh", "u_5678", netip.MustParseAddr("1.2.3.4"), []string{"topic1"}))
+
+		subs, err = store.SubscriptionsForTopic("topic1")
+		require.Nil(t, err)
+		require.Len(t, subs, 1)
 		require.Equal(t, "u_5678", subs[0].UserID)
 	})
 }
@@ -245,6 +375,66 @@ func TestStoreRemoveExpired(t *testing.T) {
 		require.Nil(t, store.RemoveExpiredSubscriptions(9*24*time.Hour))
 
 		// List again, should be 0
+		subs, err = store.SubscriptionsForTopic("topic1")
+		require.Nil(t, err)
+		require.Len(t, subs, 0)
+	})
+}
+
+func TestStoreUpsertSubscriptionOtherAuthKeyRejected(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, store *webpush.Store) {
+		require.Nil(t, store.UpsertSubscription(testWebPushEndpoint, "auth-key", "p256dh-key", "u_1234", netip.MustParseAddr("1.2.3.4"), []string{"topic1"}))
+
+		// Knowing the endpoint is not enough to take over the subscription, neither anonymously nor as another user
+		err := store.UpsertSubscription(testWebPushEndpoint, "attacker-auth", "attacker-p256dh", "", netip.MustParseAddr("9.9.9.9"), []string{"topic2"})
+		require.ErrorIs(t, err, webpush.ErrWebPushSubscriptionNotOwned)
+		err = store.UpsertSubscription(testWebPushEndpoint, "attacker-auth", "attacker-p256dh", "u_5678", netip.MustParseAddr("9.9.9.9"), []string{"topic2"})
+		require.ErrorIs(t, err, webpush.ErrWebPushSubscriptionNotOwned)
+
+		subs, err := store.SubscriptionsForTopic("topic1")
+		require.Nil(t, err)
+		require.Len(t, subs, 1)
+		require.Equal(t, "auth-key", subs[0].Auth)
+		require.Equal(t, "p256dh-key", subs[0].P256dh)
+		require.Equal(t, "u_1234", subs[0].UserID)
+		subs, err = store.SubscriptionsForTopic("topic2")
+		require.Nil(t, err)
+		require.Len(t, subs, 0)
+	})
+}
+
+func TestStoreUpsertSubscriptionAnonymousOtherAuthKeyRejected(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, store *webpush.Store) {
+		// An anonymous subscription can only be changed with its auth key; an empty user ID matches nobody
+		require.Nil(t, store.UpsertSubscription(testWebPushEndpoint, "auth-key", "p256dh-key", "", netip.MustParseAddr("1.2.3.4"), []string{"topic1"}))
+		err := store.UpsertSubscription(testWebPushEndpoint, "attacker-auth", "attacker-p256dh", "", netip.MustParseAddr("9.9.9.9"), []string{})
+		require.ErrorIs(t, err, webpush.ErrWebPushSubscriptionNotOwned)
+
+		subs, err := store.SubscriptionsForTopic("topic1")
+		require.Nil(t, err)
+		require.Len(t, subs, 1)
+		require.Equal(t, "auth-key", subs[0].Auth)
+	})
+}
+
+func TestStoreRemoveSubscription(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, store *webpush.Store) {
+		require.Nil(t, store.UpsertSubscription(testWebPushEndpoint+"0", "auth-key-0", "p256dh-key", "u_1234", netip.MustParseAddr("1.2.3.4"), []string{"topic1"}))
+		require.Nil(t, store.UpsertSubscription(testWebPushEndpoint+"1", "auth-key-1", "p256dh-key", "u_1234", netip.MustParseAddr("1.2.3.4"), []string{"topic1"}))
+		require.Nil(t, store.UpsertSubscription(testWebPushEndpoint+"2", "auth-key-2", "p256dh-key", "", netip.MustParseAddr("1.2.3.4"), []string{"topic1"}))
+
+		// Neither the endpoint alone, a wrong auth key, nor another (or no) user removes anything
+		require.Nil(t, store.RemoveSubscription(testWebPushEndpoint+"0", "", ""))
+		require.Nil(t, store.RemoveSubscription(testWebPushEndpoint+"0", "wrong-auth", "u_5678"))
+		require.Nil(t, store.RemoveSubscription(testWebPushEndpoint+"2", "", ""))
+		subs, err := store.SubscriptionsForTopic("topic1")
+		require.Nil(t, err)
+		require.Len(t, subs, 3)
+
+		// The auth key removes it, and so does the owning user
+		require.Nil(t, store.RemoveSubscription(testWebPushEndpoint+"0", "auth-key-0", ""))
+		require.Nil(t, store.RemoveSubscription(testWebPushEndpoint+"1", "", "u_1234"))
+		require.Nil(t, store.RemoveSubscription(testWebPushEndpoint+"2", "auth-key-2", ""))
 		subs, err = store.SubscriptionsForTopic("topic1")
 		require.Nil(t, err)
 		require.Len(t, subs, 0)
