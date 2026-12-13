@@ -1,6 +1,6 @@
-FROM golang:1.25-bookworm AS builder
+FROM golang:1.26-bookworm AS builder
 
-ARG VERSION=osc
+ARG VERSION=v2.38.4
 ARG NODE_MAJOR=20
 
 RUN apt-get update && apt-get install -y \
@@ -25,10 +25,21 @@ RUN cd web && npm run build \
 # Build Go binary (CGO required for SQLite)
 COPY go.mod go.sum main.go ./
 COPY assets ./assets
+COPY action ./action
+COPY ban ./ban
+COPY cluster ./cluster
+COPY limit ./limit
+COPY mail ./mail
+COPY metrics ./metrics
+COPY template ./template
+COPY topic ./topic
+COPY twilio ./twilio
+COPY visitor ./visitor
 COPY attachment ./attachment
 COPY client ./client
 COPY cmd ./cmd
 COPY db ./db
+COPY device ./device
 COPY log ./log
 COPY message ./message
 COPY model ./model
