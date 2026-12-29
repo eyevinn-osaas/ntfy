@@ -43,7 +43,7 @@ flowchart LR
 | `token` (`cmd/token.go`) | access tokens | `add`, `remove`, `list`, `generate` |
 | `tier` (`cmd/tier.go`) | tiers | `add`, `change`, `remove`, `list` |
 | `webpush` (`cmd/webpush.go`) | VAPID keys as a `server.yml` fragment | `keys` |
-| `cluster` (`cmd/cluster.go`) | an experimental node's view of the cluster | `status` |
+| `cluster` (`cmd/cluster.go`) | a node's view of the cluster | `status` |
 
 The admin commands don't call a running server: `createUserManager` (`cmd/user.go`) opens the same database
 directly (Postgres if `database-url`, else SQLite `auth-file`), with provisioning and the access cache disabled.
@@ -204,7 +204,7 @@ ntfy serve
    |  +- user.NewPostgresManager / NewSQLiteManager
    |  +- newFirebaseClient
    |  +- limit.New, newVisitorEnv, topicService
-   |  +- cluster.New                      enabled by experimental-cluster-listen
+   |  +- cluster.New                      enabled by cluster-listen
    |  +- go runTail, limiter.Start, topicService.Start
    +- go sigHandlerShutdown               SIGTERM/SIGINT: Drain, then Stop
    +- s.Run()                             blocks on first listener error
@@ -219,9 +219,6 @@ ntfy serve
 
 ## Gotchas
 
-- **`doPoll` shares one options slice** across config subscriptions, so auth options accumulate (last wins; an
-  empty-auth entry removes auth for the ones after it). `doSubscribe` copies per topic.
-- **`doPoll` ignores `if:` filters**; only `doSubscribe` applies `WithFilter`.
 - **Reconnect loses messages** (no `since=`), and the 64 KB `bufio.Scanner` line limit ends the stream on longer
   lines.
 - **Credentials are plaintext** in `client.yml`.

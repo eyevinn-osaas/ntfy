@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -183,26 +182,35 @@ func (a *Manager) AuthenticateToken(token string) (*User, error) {
 }
 
 // AddUser adds a user with the given username, password and role
-func (a *Manager) AddUser(username, password string, role Role, hashed bool) error {
+func (a *Manager) AddUser(username, password string, role Role, hashed, termsAccepted bool) error {
 	hash, err := a.maybeHashPassword(password, hashed)
 	if err != nil {
 		return err
 	}
+	var accepted time.Time
+	if termsAccepted {
+		accepted = time.Now()
+	}
 	return db.ExecTx(a.db, func(tx *sql.Tx) error {
-		return a.addUserTx(tx, username, hash, role, false)
+		return a.addUserTx(tx, username, hash, role, false, accepted)
 	})
 }
 
-// addUserTx adds a user with the given username, password hash and role to the database
-func (a *Manager) addUserTx(tx *sql.Tx, username, hash string, role Role, provisioned bool) error {
+// addUserTx adds a user with the given username, password hash and role to the database. A zero
+// termsAccepted stores no acceptance.
+func (a *Manager) addUserTx(tx *sql.Tx, username, hash string, role Role, provisioned bool, termsAccepted time.Time) error {
 	if !AllowedUsername(username) || !AllowedRole(role) {
 		return ErrInvalidArgument
 	}
 	userID := util.RandomStringPrefix(userIDPrefix, userIDLength)
 	syncTopic := util.RandomStringPrefix(syncTopicPrefix, syncTopicLength)
 	now := time.Now().Unix()
-	if _, err := tx.Exec(a.queries.insertUser, userID, username, hash, string(role), syncTopic, provisioned, now); err != nil {
-		if isUniqueConstraintError(err) {
+	var accepted sql.NullInt64
+	if !termsAccepted.IsZero() {
+		accepted = sql.NullInt64{Int64: termsAccepted.Unix(), Valid: true}
+	}
+	if _, err := tx.Exec(a.queries.insertUser, userID, username, hash, string(role), syncTopic, provisioned, accepted, now); err != nil {
+		if db.IsUniqueConstraintError(err) {
 			return ErrUserExists
 		}
 		return err
@@ -294,9 +302,15 @@ func (a *Manager) ChangePassword(username, password string, hashed bool) error {
 	})
 }
 
-// changePasswordHashTx changes a user's password hash in the database
+// changePasswordHashTx changes a user's password hash, and drops any outstanding password-reset
+// link: a link mailed before the new password was chosen must not outrank it (GHSA-m9m8-2vc6-xgv4).
+// Every password write goes through here, so no caller can forget. Email-verify links are a
+// different kind and survive, so a password change does not strand a pending address.
 func (a *Manager) changePasswordHashTx(tx *sql.Tx, username, hash string) error {
 	if _, err := tx.Exec(a.queries.updateUserPass, hash, username); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(a.queries.deleteMagicLinkResetByUsername, string(MagicLinkKindPasswordReset), username); err != nil {
 		return err
 	}
 	return nil
@@ -587,8 +601,8 @@ func (a *Manager) scanUser(rows *sql.Rows) (*User, error) {
 	var id, username, hash, role, prefs, syncTopic string
 	var provisioned bool
 	var stripeCustomerID, stripeSubscriptionID, stripeSubscriptionStatus, stripeSubscriptionInterval, stripeMonthlyPriceID, stripeYearlyPriceID, tierID, tierCode, tierName sql.NullString
-	var messagesLimit, messagesExpiryDuration, emailsLimit, callsLimit, reservationsLimit, attachmentFileSizeLimit, attachmentTotalSizeLimit, attachmentExpiryDuration, attachmentBandwidthLimit, stripeSubscriptionPaidUntil, stripeSubscriptionCancelAt, deleted sql.NullInt64
-	if err := rows.Scan(&id, &username, &hash, &role, &prefs, &syncTopic, &provisioned, &stripeCustomerID, &stripeSubscriptionID, &stripeSubscriptionStatus, &stripeSubscriptionInterval, &stripeSubscriptionPaidUntil, &stripeSubscriptionCancelAt, &deleted, &tierID, &tierCode, &tierName, &messagesLimit, &messagesExpiryDuration, &emailsLimit, &callsLimit, &reservationsLimit, &attachmentFileSizeLimit, &attachmentTotalSizeLimit, &attachmentExpiryDuration, &attachmentBandwidthLimit, &stripeMonthlyPriceID, &stripeYearlyPriceID); err != nil {
+	var messagesLimit, messagesExpiryDuration, emailsLimit, callsLimit, reservationsLimit, attachmentFileSizeLimit, attachmentTotalSizeLimit, attachmentExpiryDuration, attachmentBandwidthLimit, stripeSubscriptionPaidUntil, stripeSubscriptionCancelAt, deleted, termsAccepted sql.NullInt64
+	if err := rows.Scan(&id, &username, &hash, &role, &prefs, &syncTopic, &provisioned, &termsAccepted, &stripeCustomerID, &stripeSubscriptionID, &stripeSubscriptionStatus, &stripeSubscriptionInterval, &stripeSubscriptionPaidUntil, &stripeSubscriptionCancelAt, &deleted, &tierID, &tierCode, &tierName, &messagesLimit, &messagesExpiryDuration, &emailsLimit, &callsLimit, &reservationsLimit, &attachmentFileSizeLimit, &attachmentTotalSizeLimit, &attachmentExpiryDuration, &attachmentBandwidthLimit, &stripeMonthlyPriceID, &stripeYearlyPriceID); err != nil {
 		return nil, err
 	} else if err := rows.Err(); err != nil {
 		return nil, err
@@ -610,6 +624,9 @@ func (a *Manager) scanUser(rows *sql.Rows) (*User, error) {
 			StripeSubscriptionCancelAt:  time.Unix(stripeSubscriptionCancelAt.Int64, 0),                     // May be zero
 		},
 		Deleted: deleted.Valid,
+	}
+	if termsAccepted.Valid {
+		user.TermsAccepted = time.Unix(termsAccepted.Int64, 0)
 	}
 	if err := json.Unmarshal([]byte(prefs), user.Prefs); err != nil {
 		return nil, err
@@ -1433,7 +1450,7 @@ func (a *Manager) PhoneNumbers(userID string) ([]string, error) {
 // AddPhoneNumber adds a phone number to the user with the given user ID
 func (a *Manager) AddPhoneNumber(userID, phoneNumber string) error {
 	if _, err := a.db.Exec(a.queries.insertPhoneNumber, userID, phoneNumber); err != nil {
-		if isUniqueConstraintError(err) {
+		if db.IsUniqueConstraintError(err) {
 			return ErrPhoneNumberExists
 		}
 		return err
@@ -1486,7 +1503,7 @@ func (a *Manager) Emails(userID string) (Emails, error) {
 // AddEmail adds a verified email address to the user with the given user ID
 func (a *Manager) AddEmail(userID, email string) error {
 	if _, err := a.db.Exec(a.queries.insertEmail, userID, email); err != nil {
-		if isUniqueConstraintError(err) {
+		if db.IsUniqueConstraintError(err) {
 			return ErrEmailExists
 		}
 		return err
@@ -1497,9 +1514,30 @@ func (a *Manager) AddEmail(userID, email string) error {
 // RemoveEmail deletes a verified email address from the user with the given user ID.
 // Removing the primary email leaves the account with no primary -- there is deliberately
 // no auto-promotion of another verified address; the user is nudged to pick a new one.
+//
+// Removing an address also drops any outstanding password-reset link (GHSA-m9m8-2vc6-xgv4), but
+// only when a row actually went away: the caller doubles as "cancel a pending verification", and
+// pending addresses live in user_magic_link, so a cancel must not take a good link with it.
+// Not narrowed to the primary address, which would cost a read; reaching this call needs the
+// current password, so a locked-out user cannot trip it.
 func (a *Manager) RemoveEmail(userID, email string) error {
-	_, err := a.db.Exec(a.queries.deleteEmail, userID, email)
-	return err
+	return db.ExecTx(a.db, func(tx *sql.Tx) error {
+		res, err := tx.Exec(a.queries.deleteEmail, userID, email)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return nil // Nothing removed (pending cancel, or not this account's address)
+		}
+		if _, err := tx.Exec(a.queries.deleteMagicLinkResetPassword, string(MagicLinkKindPasswordReset), userID); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // PrimaryEmail returns the user's primary (recovery) email address, or an empty string if
@@ -1559,25 +1597,48 @@ func (a *Manager) PendingEmails(userID string) ([]string, error) {
 // primary email on another account (enforced by the global partial unique index).
 func (a *Manager) SetPrimaryEmail(userID, email string) error {
 	return db.ExecTx(a.db, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(a.queries.updateEmailClearPrimary, userID); err != nil {
-			return err
-		}
-		res, err := tx.Exec(a.queries.updateEmailSetPrimary, userID, email)
-		if err != nil {
-			if isUniqueConstraintError(err) {
-				return ErrEmailPrimaryElsewhere
-			}
-			return err
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if affected == 0 {
-			return ErrEmailNotFound // Address not verified on this account
-		}
-		return nil
+		return a.setPrimaryEmailTx(tx, userID, email)
 	})
+}
+
+// SetPrimaryEmailAllowUnverified is SetPrimaryEmail for an address the user may not have verified.
+// It is added as verified without a verification link, so the caller must know that it is the user's.
+func (a *Manager) SetPrimaryEmailAllowUnverified(userID, email string) error {
+	return db.ExecTx(a.db, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(a.queries.deleteMagicLinkEmailVerify, string(MagicLinkKindEmailVerify), userID, email); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(a.queries.insertEmailIgnore, userID, email); err != nil {
+			return err
+		}
+		return a.setPrimaryEmailTx(tx, userID, email)
+	})
+}
+
+func (a *Manager) setPrimaryEmailTx(tx *sql.Tx, userID, email string) error {
+	if _, err := tx.Exec(a.queries.updateEmailClearPrimary, userID); err != nil {
+		return err
+	}
+	res, err := tx.Exec(a.queries.updateEmailSetPrimary, userID, email)
+	if err != nil {
+		if db.IsUniqueConstraintError(err) {
+			return ErrEmailPrimaryElsewhere
+		}
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrEmailNotFound // Address not verified on this account
+	}
+	// A reset link mailed to the old address is no longer the owner's to receive
+	// (GHSA-m9m8-2vc6-xgv4). After the checks above, so a rejected set-primary keeps the link.
+	if _, err := tx.Exec(a.queries.deleteMagicLinkResetPassword, string(MagicLinkKindPasswordReset), userID); err != nil {
+		return err
+	}
+	return nil
 }
 
 // AddMagicLink generates a fresh magic-link token of the given kind, stores it (hashed, replacing
@@ -1716,9 +1777,10 @@ func (a *Manager) VerifyEmail(rawToken string) (*MagicLink, error) {
 }
 
 // ResetPassword consumes a password-reset magic link, identified by its raw token: after
-// validating the token (kind + expiry), it sets the user's password and deletes the link in one
+// validating the token (kind + expiry), it deletes the link and sets the user's password in one
 // transaction. Existing access tokens are intentionally left valid (only the password changes).
-// Returns ErrMagicLinkNotFound if the token is invalid, expired, or not a reset token.
+// Returns ErrMagicLinkNotFound if the token is invalid, expired, not a reset token, or was
+// invalidated before the write.
 func (a *Manager) ResetPassword(rawToken, newPassword string) error {
 	m, err := a.MagicLinkByHash(hashToken(rawToken))
 	if err != nil {
@@ -1739,13 +1801,21 @@ func (a *Manager) ResetPassword(rawToken, newPassword string) error {
 		return err
 	}
 	return db.ExecTx(a.db, func(tx *sql.Tx) error {
-		if err := a.changePasswordHashTx(tx, u.Name, hash); err != nil {
+		// Consume before writing, and insist the row was still there: the check above read from
+		// db.ReadOnly() (a replica, when configured) with bcrypt hashing since, so the link may
+		// have been invalidated or already redeemed in between (GHSA-m9m8-2vc6-xgv4).
+		res, err := tx.Exec(a.queries.deleteMagicLinkByHash, m.TokenHash)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(a.queries.deleteMagicLinkByHash, m.TokenHash); err != nil {
+		affected, err := res.RowsAffected()
+		if err != nil {
 			return err
 		}
-		return nil
+		if affected == 0 {
+			return ErrMagicLinkNotFound
+		}
+		return a.changePasswordHashTx(tx, u.Name, hash)
 	})
 }
 
@@ -1853,7 +1923,7 @@ func (a *Manager) maybeProvisionUsers(tx *sql.Tx, provisionUsernames []string, e
 			return u.Name == user.Name
 		})
 		if !exists {
-			if err := a.addUserTx(tx, user.Name, user.Hash, user.Role, true); err != nil && !errors.Is(err, ErrUserExists) {
+			if err := a.addUserTx(tx, user.Name, user.Hash, user.Role, true, time.Time{}); err != nil && !errors.Is(err, ErrUserExists) {
 				return fmt.Errorf("failed to add provisioned user %s: %v", user.Name, err)
 			}
 		} else {
@@ -1953,10 +2023,4 @@ func (a *Manager) Close() error {
 		}
 	}
 	return a.db.Close()
-}
-
-// isUniqueConstraintError checks if the error is a unique constraint violation for both SQLite and PostgreSQL
-func isUniqueConstraintError(err error) bool {
-	errStr := err.Error()
-	return strings.Contains(errStr, "UNIQUE constraint failed") || strings.Contains(errStr, "23505")
 }

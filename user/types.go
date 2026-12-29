@@ -12,17 +12,18 @@ import (
 
 // User is a struct that represents a user
 type User struct {
-	ID          string
-	Name        string
-	Hash        string // Password hash (bcrypt)
-	Token       string // Only set if token was used to log in
-	Role        Role
-	Prefs       *Prefs
-	Tier        *Tier
-	Billing     *Billing
-	SyncTopic   string
-	Provisioned bool // Whether the user was provisioned by the config file
-	Deleted     bool // Whether the user was soft-deleted
+	ID            string
+	Name          string
+	Hash          string // Password hash (bcrypt)
+	Token         string // Only set if token was used to log in
+	Role          Role
+	Prefs         *Prefs
+	Tier          *Tier
+	Billing       *Billing
+	SyncTopic     string
+	Provisioned   bool      // Whether the user was provisioned by the config file
+	TermsAccepted time.Time // When the user accepted the terms of service at signup; zero if they never did
+	Deleted       bool      // Whether the user was soft-deleted
 }
 
 // TierID returns the ID of the User.Tier, or an empty string if the user has no tier,
@@ -433,13 +434,14 @@ type queries struct {
 	updateEmailClearPrimary string
 
 	// Magic link queries (email verification + password reset)
-	insertMagicLink              string
-	selectMagicLinkByHash        string
-	deleteMagicLinkByHash        string
-	deleteMagicLinkEmailVerify   string // Delete pending email_verify rows for (user_id, email)
-	deleteMagicLinkResetPassword string // Delete the active password_reset row for user_id
-	selectPendingEmails          string // Pending (unverified) email addresses for a user
-	deleteExpiredMagicLinks      string
+	insertMagicLink                string
+	selectMagicLinkByHash          string
+	deleteMagicLinkByHash          string
+	deleteMagicLinkEmailVerify     string // Delete pending email_verify rows for (user_id, email)
+	deleteMagicLinkResetPassword   string // Delete the active password_reset row for user_id
+	deleteMagicLinkResetByUsername string // Same, keyed by username (password writes only have the name)
+	selectPendingEmails            string // Pending (unverified) email addresses for a user
+	deleteExpiredMagicLinks        string
 
 	// Billing queries
 	updateBilling string

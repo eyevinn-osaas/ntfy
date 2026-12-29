@@ -19,10 +19,11 @@ func (s *Server) execManager() {
 		s.pruneAttachments()
 		s.pruneMessages()
 		s.pruneAndNotifyWebPushSubscriptions()
+		s.pruneDevices()
+		s.countDevices()
+	} else {
+		clearDeviceGauges()
 	}
-
-	// Device count, for the registry limit
-	s.countDevices()
 
 	// Message count
 	messagesCached, err := s.messageCache.MessagesCount()

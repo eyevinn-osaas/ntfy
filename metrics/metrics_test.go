@@ -38,10 +38,18 @@ var expectedMetricNames = []string{
 	"ntfy_db_pool_wait_seconds_total",
 	"ntfy_db_pool_waits_total",
 	"ntfy_db_up",
+	"ntfy_devices_total",
 	"ntfy_emails_received_failure",
 	"ntfy_emails_received_success",
 	"ntfy_emails_sent_failure",
 	"ntfy_emails_sent_success",
+	"ntfy_firebase_device_lookup_duration_seconds",
+	"ntfy_firebase_device_queue_depth",
+	"ntfy_firebase_device_queue_wait_seconds",
+	"ntfy_firebase_device_registrations_total",
+	"ntfy_firebase_device_send_duration_seconds",
+	"ntfy_firebase_device_sends_total",
+	"ntfy_firebase_devices_per_message",
 	"ntfy_firebase_limited_total",
 	"ntfy_firebase_published_failure",
 	"ntfy_firebase_published_success",
@@ -69,6 +77,8 @@ func TestRegisteredMetricNames(t *testing.T) {
 	ClusterSendErrors.WithLabelValues("/v1/cluster/message")
 	ClusterPeerBatchesReceived.WithLabelValues("node-b").Inc()
 	ClusterPeerLastSendSuccess.WithLabelValues("node-b").Set(1)
+	FirebaseDeviceSends.WithLabelValues("ios", "ok").Inc()
+	FirebaseDeviceRegistrations.WithLabelValues("ios", "created").Inc()
 	SetDBPoolsFunc(func() []*DBPool {
 		return []*DBPool{
 			{

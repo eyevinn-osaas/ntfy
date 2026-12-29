@@ -7,8 +7,18 @@ will appear in the web app, and pop up as a notification.**
     <a href="../../static/img/web-subscribe.png"><img src="../../static/img/web-subscribe.png"/></a> 
 </div>
 
+## Search notifications
+
+Click the search icon in the action bar, or press Ctrl+F (Cmd+F on macOS), to find text in message titles, bodies, or
+tags. Search is case-insensitive and covers all notifications stored in your browser, including older messages further
+down the list. Search within a topic to limit results to that topic, or open **All notifications** to search across your
+subscriptions. Click the X or press Escape in the search field to show the full list again.
+
 ## Publish messages
 To learn how to send messages, check out the [publishing page](../publish.md).
+
+If you use the web app of a self-hosted ntfy server, you can subscribe to topics on ntfy.sh, but you cannot publish to them, 
+since ntfy.sh [blocks publishing from other websites](../publish.md#publishing-from-a-website).
 
 <div id="web-screenshots" class="screenshots">
     <a href="../../static/img/web-detail.png"><img src="../../static/img/web-detail.png"/></a> 
