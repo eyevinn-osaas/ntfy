@@ -1,6 +1,6 @@
-FROM golang:1.26-bookworm AS builder
+FROM golang:1.27.5-bookworm AS builder
 
-ARG VERSION=v2.38.4
+ARG VERSION=v2.39.0
 ARG NODE_MAJOR=20
 
 RUN apt-get update && apt-get install -y \
@@ -14,41 +14,13 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
+# Build the exact upstream release, not the fork's branch head
+RUN git clone --depth 1 --branch "$VERSION" https://github.com/binwiederhier/ntfy.git /app
+
 # Build web UI
-COPY web/package.json web/package-lock.json ./web/
-RUN cd web && npm ci
-COPY web ./web
-RUN cd web && npm run build \
+RUN cd web && npm ci && npm run build \
     && mv build/index.html build/app.html \
     && rm -f build/config.js
-
-# Build Go binary (CGO required for SQLite)
-COPY go.mod go.sum main.go ./
-COPY assets ./assets
-COPY action ./action
-COPY ban ./ban
-COPY cluster ./cluster
-COPY limit ./limit
-COPY mail ./mail
-COPY metrics ./metrics
-COPY template ./template
-COPY topic ./topic
-COPY twilio ./twilio
-COPY visitor ./visitor
-COPY attachment ./attachment
-COPY client ./client
-COPY cmd ./cmd
-COPY db ./db
-COPY device ./device
-COPY log ./log
-COPY message ./message
-COPY model ./model
-COPY payments ./payments
-COPY s3 ./s3
-COPY server ./server
-COPY user ./user
-COPY util ./util
-COPY webpush ./webpush
 
 # Move the web build into place and create placeholder docs dir
 RUN mv web/build server/site \
